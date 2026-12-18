@@ -10,3 +10,4 @@ pub mod grain_pool;
 pub mod reverb;
 pub mod ring_buffer;
 pub mod rng;
+pub mod shimmer;

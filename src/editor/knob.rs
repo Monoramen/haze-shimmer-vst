@@ -1,7 +1,7 @@
 use nih_plug::context::gui::ParamSetter;
 use nih_plug::prelude::Param;
 use nih_plug_egui::egui::{
-    self, Align2, Color32, FontId, Pos2, Response, Sense, Shape, Stroke, Ui, Vec2, Widget,
+    self, Align2, Color32, FontId, Pos2, Response, Sense, Stroke, Ui, Vec2, Widget,
 };
 use std::f32::consts::PI;
 
@@ -12,7 +12,6 @@ pub struct ParamKnob<'a, P: Param> {
     param: &'a P,
     setter: &'a ParamSetter<'a>,
     label: &'a str,
-    diameter: f32,
 }
 
 impl<'a, P: Param> ParamKnob<'a, P> {
@@ -21,14 +20,14 @@ impl<'a, P: Param> ParamKnob<'a, P> {
             param,
             setter,
             label,
-            diameter: 44.0,
         }
     }
 }
 
 impl<'a, P: Param> Widget for ParamKnob<'a, P> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let desired = Vec2::new(self.diameter + 16.0, self.diameter + 32.0);
+        let diameter = if super::compact(ui) { 34.0 } else { 50.0 };
+        let desired = Vec2::new(ui.spacing().interact_size.x, diameter + 32.0);
         let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
 
         let mut normalized = self.param.modulated_normalized_value();
@@ -75,64 +74,58 @@ impl<'a, P: Param> Widget for ParamKnob<'a, P> {
 
         if response.double_clicked() {
             self.setter.begin_set_parameter(self.param);
-            self.setter.set_parameter_normalized(
-                self.param,
-                self.param.default_normalized_value(),
-            );
+            self.setter
+                .set_parameter_normalized(self.param, self.param.default_normalized_value());
             self.setter.end_set_parameter(self.param);
         }
 
+        let colors = super::palette(ui.visuals().dark_mode);
         let painter = ui.painter_at(rect);
-        let center = Pos2::new(rect.center().x, rect.min.y + 16.0 + self.diameter * 0.5);
-        let radius = self.diameter * 0.5;
+        let center = Pos2::new(rect.center().x, rect.min.y + 16.0 + diameter * 0.5);
+        let radius = diameter * 0.5;
 
         painter.text(
             Pos2::new(rect.center().x, rect.min.y + 9.0),
             Align2::CENTER_CENTER,
             self.label,
             FontId::proportional(11.0),
-            Color32::from_rgb(200, 200, 216),
+            colors.text,
         );
 
-        draw_arc(
-            &painter,
-            center,
-            radius * 0.88,
-            ARC_START,
-            ARC_START + ARC_SWEEP,
-            3.0,
-            Color32::from_rgb(51, 51, 60),
-        );
-
+        // Engraved scale and a layered bakelite knob.
+        for tick in 0..=10 {
+            let angle = ARC_START + ARC_SWEEP * tick as f32 / 10.0;
+            let point = |r: f32| Pos2::new(center.x + r * angle.cos(), center.y + r * angle.sin());
+            painter.line_segment(
+                [point(radius * 0.82), point(radius * 0.95)],
+                Stroke::new(if tick % 5 == 0 { 1.5 } else { 1.0 }, colors.ticks),
+            );
+        }
         let value_angle = ARC_START + ARC_SWEEP * normalized;
-        draw_arc(
-            &painter,
-            center,
-            radius * 0.88,
-            ARC_START,
-            value_angle,
-            3.0,
-            Color32::from_rgb(74, 158, 255),
+        painter.circle_filled(
+            center + Vec2::new(1.0, 2.0),
+            radius * 0.72,
+            colors.knob_shadow,
         );
-
-        painter.circle_filled(center, radius * 0.68, Color32::from_rgb(26, 26, 31));
+        painter.circle_filled(center, radius * 0.72, colors.knob);
+        painter.circle_stroke(center, radius * 0.72, Stroke::new(1.0, colors.well));
+        painter.circle_filled(center - Vec2::new(1.0, 1.0), radius * 0.56, colors.cap);
         painter.circle_stroke(
-            center,
-            radius * 0.68,
-            Stroke::new(1.0, Color32::from_rgb(68, 68, 79)),
+            center - Vec2::new(1.0, 1.0),
+            radius * 0.54,
+            Stroke::new(1.0, colors.edge),
         );
-
         let inner = Pos2::new(
-            center.x + (radius * 0.2) * value_angle.cos(),
-            center.y + (radius * 0.2) * value_angle.sin(),
+            center.x + radius * 0.24 * value_angle.cos(),
+            center.y + radius * 0.24 * value_angle.sin(),
         );
         let outer = Pos2::new(
-            center.x + (radius * 0.62) * value_angle.cos(),
-            center.y + (radius * 0.62) * value_angle.sin(),
+            center.x + radius * 0.62 * value_angle.cos(),
+            center.y + radius * 0.62 * value_angle.sin(),
         );
         painter.line_segment(
             [inner, outer],
-            Stroke::new(2.0, Color32::from_rgb(232, 232, 240)),
+            Stroke::new(2.0, Color32::from_rgb(239, 220, 170)),
         );
 
         let value_str = self
@@ -142,30 +135,10 @@ impl<'a, P: Param> Widget for ParamKnob<'a, P> {
             Pos2::new(rect.center().x, rect.max.y - 7.0),
             Align2::CENTER_CENTER,
             value_str,
-            FontId::proportional(10.0),
-            Color32::from_rgb(200, 200, 210),
+            FontId::proportional(11.0),
+            ui.visuals().selection.bg_fill,
         );
 
         response.on_hover_cursor(egui::CursorIcon::ResizeVertical)
     }
-}
-
-fn draw_arc(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    start: f32,
-    end: f32,
-    stroke_width: f32,
-    color: Color32,
-) {
-    let segments = 48;
-    let step = (end - start) / segments as f32;
-    let points: Vec<Pos2> = (0..=segments)
-        .map(|i| {
-            let a = start + step * i as f32;
-            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
-        })
-        .collect();
-    painter.add(Shape::line(points, Stroke::new(stroke_width, color)));
 }

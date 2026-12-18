@@ -1,7 +1,9 @@
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
+use crate::dsp::grain_pool::PitchMode;
+use crate::dsp::shimmer::ShimmerMode;
 use crate::editor;
 
 #[derive(Params)]
@@ -9,11 +11,20 @@ pub struct ShimmerParams {
     #[persist = "editor-state"]
     pub editor_state: Arc<EguiState>,
 
+    #[persist = "dark-theme"]
+    pub dark_theme: AtomicBool,
+
+    #[id = "shimmer_mode"]
+    pub shimmer_mode: EnumParam<ShimmerMode>,
+
     #[id = "grain_size_ms"]
     pub grain_size_ms: FloatParam,
 
     #[id = "pitch_shift_semitones"]
     pub pitch_shift_semitones: FloatParam,
+
+    #[id = "pitch_mode"]
+    pub pitch_mode: EnumParam<PitchMode>,
 
     #[id = "grain_density"]
     pub grain_density: FloatParam,
@@ -54,7 +65,7 @@ pub struct ShimmerParams {
     #[id = "grain_delay_sync"]
     pub grain_delay_sync: BoolParam,
 
-    /// Note division index: 0=1/1, 1=1/2, 2=1/4, 3=1/8, 4=1/16, 5=1/4T, 6=1/8T
+    /// Note division index, corresponding to DIVISION_BEATS.
     #[id = "grain_delay_division"]
     pub grain_delay_division: IntParam,
 
@@ -97,7 +108,7 @@ pub struct ShimmerParams {
     #[id = "gd_mix"]
     pub gd_mix: FloatParam,
 
-    /// Grain delay stereo pan offset in samples (L early → R late).
+    /// Grain delay wet stereo balance (-1=left, 0=center, 1=right).
     #[id = "gd_pan"]
     pub gd_pan: FloatParam,
 
@@ -126,6 +137,9 @@ impl Default for ShimmerParams {
     fn default() -> Self {
         Self {
             editor_state: editor::default_state(),
+            dark_theme: AtomicBool::new(false),
+
+            shimmer_mode: EnumParam::new("Shimmer Mode", ShimmerMode::Granular),
 
             grain_size_ms: FloatParam::new(
                 "Grain Size",
@@ -140,6 +154,7 @@ impl Default for ShimmerParams {
             .with_smoother(SmoothingStyle::Linear(30.0))
             .with_value_to_string(Arc::new(|v| format!("{v:.1}"))),
 
+            pitch_mode: EnumParam::new("Pitch Mode", PitchMode::Classic),
             pitch_shift_semitones: FloatParam::new(
                 "Pitch Shift",
                 12.0,
@@ -269,10 +284,10 @@ impl Default for ShimmerParams {
                 6, // default 1/4
                 IntRange::Linear { min: 0, max: 13 },
             )
-            .with_value_to_string(Arc::new(|v| match v as i32 {
-                0 => "4/1".to_string(),
+            .with_value_to_string(Arc::new(|v| match v {
+                0 => "2/1".to_string(),
                 1 => "3/1".to_string(),
-                2 => "2/1".to_string(),
+                2 => "4/1".to_string(),
                 3 => "1/1".to_string(),
                 4 => "1/2".to_string(),
                 5 => "1/2T".to_string(),

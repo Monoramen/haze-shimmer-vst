@@ -2,10 +2,21 @@ use super::envelope::EnvelopeShape;
 use super::grain::Grain;
 use super::ring_buffer::RingBuffer;
 use super::rng::Rng;
+use nih_plug::prelude::Enum;
 
 pub const MAX_GRAINS: usize = 64;
 
+#[derive(Enum, Clone, Copy, PartialEq, Eq)]
+pub enum PitchMode {
+    Classic,
+    Tuned,
+    Orbit,
+}
+
+pub const ORBIT_OFFSETS: [f64; 4] = [0.0, -5.0, -12.0, -5.0];
+
 pub struct GrainParams {
+    pub mode: PitchMode,
     pub size_samples: f64,
     /// Pitch shift in semitones. speed = 2^(st/12).
     pub semitones: f64,
@@ -19,8 +30,12 @@ pub struct GrainParams {
 
 impl GrainParams {
     #[inline]
-    pub fn base_speed(&self) -> f64 {
-        2.0_f64.powf(self.semitones / 12.0)
+    fn base_speed(&self, index: u64) -> f64 {
+        let offset = match self.mode {
+            PitchMode::Orbit => ORBIT_OFFSETS[index as usize % ORBIT_OFFSETS.len()],
+            _ => 0.0,
+        };
+        2.0_f64.powf((self.semitones + offset) / 12.0)
     }
 }
 
@@ -57,9 +72,14 @@ impl GrainPool {
         // used by this grain — keeps the overlap grid aligned.
         let cents = self.rng.next_bipolar() * params.pitch_jitter_cents;
         let speed_mult = 2.0_f64.powf(cents as f64 / 1200.0);
-        let speed = params.base_speed() * speed_mult;
-
-        let base_delay = speed * params.size_samples;
+        let ratio = params.base_speed(self.spawn_index) * speed_mult;
+        // Classic keeps both the original read increment and start position.
+        let speed = if params.mode == PitchMode::Classic {
+            ratio + 1.0
+        } else {
+            ratio
+        };
+        let base_delay = ratio * params.size_samples;
 
         // Phase-offset overlapping grains so they don't read the same buffer
         // position in lockstep. The offset cycles within one grain size:
@@ -76,7 +96,10 @@ impl GrainPool {
         // lookahead for cubic interp).
         let jitter_range = params.position_jitter as f64 * params.size_samples;
         let jitter = self.rng.next_bipolar() as f64 * jitter_range;
-        let min_delay = params.size_samples + 2.0;
+        let min_delay = match params.mode {
+            PitchMode::Classic => params.size_samples + 2.0,
+            _ => params.size_samples * (speed - 1.0).max(1.0) + 2.0,
+        };
         let start_delay = (base_delay + phase_offset + jitter).max(min_delay);
 
         // Coherent-sum normalization: overlapping grains read correlated
@@ -128,5 +151,69 @@ impl GrainPool {
             out += g.tick(buffer);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitch_modes_and_reset() {
+        let mut pool = GrainPool::new();
+        let mut params = GrainParams {
+            mode: PitchMode::Classic,
+            size_samples: 4800.0,
+            semitones: 12.0,
+            density_hz: 20.0,
+            envelope: EnvelopeShape::default(),
+            position_jitter: 0.0,
+            pitch_jitter_cents: 0.0,
+            sample_rate: 48000.0,
+        };
+        pool.spawn(&params);
+        assert_eq!(pool.grains[0].speed, 3.0);
+        params.mode = PitchMode::Tuned;
+        pool.spawn(&params);
+        assert_eq!(pool.grains[1].speed, 2.0);
+        params.mode = PitchMode::Orbit;
+        for _ in 0..2 {
+            pool.reset();
+            for (i, ratio) in [2.0, 1.498307077, 1.0, 1.498307077, 2.0]
+                .into_iter()
+                .enumerate()
+            {
+                pool.spawn(&params);
+                assert!((pool.grains[i].speed - ratio).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn changing_mode_keeps_active_grains_and_stereo_pools_in_sync() {
+        let mut left = GrainPool::new();
+        let mut right = GrainPool::new();
+        let mut params = GrainParams {
+            mode: PitchMode::Tuned,
+            size_samples: 4800.0,
+            semitones: 12.0,
+            density_hz: 20.0,
+            envelope: EnvelopeShape::default(),
+            position_jitter: 0.2,
+            pitch_jitter_cents: 25.0,
+            sample_rate: 48000.0,
+        };
+        left.spawn(&params);
+        right.spawn(&params);
+        let original_speed = left.grains[0].speed;
+        params.mode = PitchMode::Orbit;
+        left.spawn(&params);
+        right.spawn(&params);
+        assert_eq!(left.grains[0].speed, original_speed);
+        assert_eq!(left.spawn_index, 2);
+        for i in 0..2 {
+            assert_eq!(left.grains[i].speed, right.grains[i].speed);
+            assert_eq!(left.grains[i].current_delay, right.grains[i].current_delay);
+        }
     }
 }

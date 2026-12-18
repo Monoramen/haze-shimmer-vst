@@ -21,8 +21,8 @@ pub struct GrainDelay {
 
 impl GrainDelay {
     pub fn new(sample_rate: f32) -> Self {
-        let max_samples =
-            ((2000.0_f32 * 0.001 * sample_rate).ceil() as usize + 4).next_power_of_two();
+        let max_samples = ((crate::MAX_SYNC_DELAY_MS * 0.001 * sample_rate).ceil() as usize + 4)
+            .next_power_of_two();
         Self {
             line_l: DelayLine::with_min_capacity(max_samples),
             line_r: DelayLine::with_min_capacity(max_samples),
@@ -59,6 +59,7 @@ impl GrainDelay {
         mode: i32,
         sample_rate: f32,
         mix: f32,
+        pan: f32,
         detune_cents: f32,
         hpf_hz: f32,
         lpf_hz: f32,
@@ -95,8 +96,8 @@ impl GrainDelay {
         };
         let duck_gain = 1.0 - duck * self.duck_env.min(1.0);
 
-        let wet_l = filt_l * duck_gain;
-        let wet_r = filt_r * duck_gain;
+        let wet_l = filt_l * duck_gain * (1.0 - pan.max(0.0));
+        let wet_r = filt_r * duck_gain * (1.0 + pan.min(0.0));
 
         // Mix dry/wet.
         let out_l = in_l * (1.0 - mix) + wet_l * mix;
@@ -179,5 +180,57 @@ impl GrainDelay {
         let out_l = out_mid + out_side;
         let out_r = out_mid - out_side;
         (out_l, out_r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pan_changes_only_delayed_signal() {
+        for pan in [-1.0, 0.0, 1.0] {
+            let mut delay = GrainDelay::new(1_000.0);
+            let mut output = (0.0, 0.0);
+            for i in 0..10 {
+                let input = if i == 0 { 0.5 } else { 0.0 };
+                output = delay.process(
+                    input, input, 10.0, 0.0, MODE_STEREO, 1_000.0, 1.0, pan, 0.0, 20.0,
+                    400.0, 0.0,
+                );
+            }
+            assert!(output.0.abs() > 0.0 || output.1.abs() > 0.0);
+            if pan == -1.0 {
+                assert_eq!(output.1, 0.0);
+            }
+            if pan == 0.0 {
+                assert_eq!(output.0, output.1);
+            }
+            if pan == 1.0 {
+                assert_eq!(output.0, 0.0);
+            }
+            let dry = delay.process(
+                0.25, 0.5, 10.0, 0.0, MODE_STEREO, 1_000.0, 0.0, pan, 0.0, 20.0,
+                400.0, 0.0,
+            );
+            assert_eq!(dry, (0.25, 0.5));
+        }
+    }
+
+    #[test]
+    fn synchronized_delay_fits_and_tracks_sample_rate() {
+        for sample_rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            let mut delay = GrainDelay::new(sample_rate);
+            let max_samples = (crate::MAX_SYNC_DELAY_MS * 0.001 * sample_rate).ceil() as usize;
+            assert!(delay.line_l.capacity() >= max_samples + 2);
+            let time_ms = crate::division_to_ms(2, 120.0);
+            let samples = (time_ms * 0.001 * sample_rate).round() as usize;
+            for index in 0..samples {
+                let input = if index == 0 { 0.5 } else { 0.0 };
+                let (left, _) =
+                    delay.process_stereo(input, 0.0, time_ms, time_ms, 0.0, sample_rate);
+                assert_eq!(left != 0.0, index == samples - 1);
+            }
+        }
     }
 }

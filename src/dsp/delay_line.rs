@@ -2,6 +2,7 @@ pub struct DelayLine {
     data: Vec<f32>,
     write_pos: usize,
     mask: usize,
+    written: usize,
 }
 
 impl DelayLine {
@@ -11,12 +12,13 @@ impl DelayLine {
             data: vec![0.0; cap],
             write_pos: 0,
             mask: cap - 1,
+            written: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        self.data.fill(0.0);
         self.write_pos = 0;
+        self.written = 0;
     }
 
     pub fn capacity(&self) -> usize {
@@ -27,6 +29,7 @@ impl DelayLine {
     pub fn write(&mut self, x: f32) {
         self.data[self.write_pos] = x;
         self.write_pos = (self.write_pos + 1) & self.mask;
+        self.written = (self.written + 1).min(self.data.len());
     }
 
     /// Fractional read using Catmull-Rom cubic interpolation.
@@ -44,10 +47,17 @@ impl DelayLine {
         let i2 = (i1 + 1) & self.mask;
         let i3 = (i1 + 2) & self.mask;
 
-        let s0 = self.data[i0];
-        let s1 = self.data[i1];
-        let s2 = self.data[i2];
-        let s3 = self.data[i3];
+        let sample = |index| {
+            if self.written == self.data.len() || index < self.written {
+                self.data[index]
+            } else {
+                0.0
+            }
+        };
+        let s0 = sample(i0);
+        let s1 = sample(i1);
+        let s2 = sample(i2);
+        let s3 = sample(i3);
 
         // Catmull-Rom cubic interpolation (same as RingBuffer::read_cubic).
         let a = -0.5 * s0 + 1.5 * s1 - 1.5 * s2 + 0.5 * s3;
@@ -55,5 +65,26 @@ impl DelayLine {
         let c = -0.5 * s0 + 0.5 * s2;
         let d2 = s1;
         a * frac * frac * frac + b * frac * frac + c * frac + d2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DelayLine;
+
+    #[test]
+    fn reset_discards_old_samples_including_interpolation_neighbors() {
+        let mut line = DelayLine::with_min_capacity(8);
+        for _ in 0..8 {
+            line.write(1.0);
+        }
+        line.clear();
+        line.write(0.0);
+        for delay in [1.0, 1.5, 2.0, 5.5, 6.0] {
+            assert_eq!(line.read(delay), 0.0);
+        }
+        line.write(0.5);
+        assert_eq!(line.read(1.0), 0.5);
+        assert_eq!(line.read(2.0), 0.0);
     }
 }

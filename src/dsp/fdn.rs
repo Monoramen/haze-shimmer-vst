@@ -78,23 +78,23 @@ impl Fdn {
         }
 
         // Apply LP filter (tonal absorption) and feedback gain.
-        for i in 0..N {
-            v[i] = self.lpf[i].process(v[i]) * fb;
+        for (i, sample) in v.iter_mut().enumerate() {
+            *sample = self.lpf[i].process(*sample) * fb;
         }
 
         // Inject stereo input: even lines get L, odd lines get R.
-        for i in 0..N {
+        for (i, sample) in v.iter_mut().enumerate() {
             if i % 2 == 0 {
-                v[i] += input_l;
+                *sample += input_l;
             } else {
-                v[i] += input_r;
+                *sample += input_r;
             }
         }
 
         // Write back into each delay line.
-        for i in 0..N {
-            self.delays[i].write(v[i]);
-            self.state[i] = v[i];
+        for (i, &sample) in v.iter().enumerate() {
+            self.delays[i].write(sample);
+            self.state[i] = sample;
         }
 
         // Mix output: L = even lines, R = odd lines.

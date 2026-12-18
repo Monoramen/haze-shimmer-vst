@@ -7,40 +7,65 @@ mod dsp;
 mod editor;
 mod params;
 
-use dsp::reverb::{Reverb, ReverbParams};
 use dsp::envelope::EnvelopeShape;
 use dsp::filters::{DcBlocker, soft_clip};
 use dsp::grain_delay::GrainDelay;
 use dsp::grain_pool::{GrainParams, GrainPool};
+use dsp::reverb::{Reverb, ReverbParams};
 use dsp::ring_buffer::RingBuffer;
+use dsp::shimmer::{ShimmerMode, SmoothShifter};
 use params::ShimmerParams;
 
 const MAX_SAMPLE_RATE: f32 = 192_000.0;
-const BUFFER_SECONDS: f32 = 2.0;
+// 400 ms * (10.08x max pitch ratio + phase offset + jitter) < 5 s.
+const BUFFER_SECONDS: f32 = 5.0;
+const MIN_TEMPO_BPM: f64 = 20.0;
+const MAX_SYNC_DELAY_MS: f32 = (16.0 * 60_000.0 / MIN_TEMPO_BPM) as f32;
+
+#[test]
+fn history_covers_maximum_grain_delay() {
+    // Size 400 ms, pitch +36 st, drift +400 ct, one size each for offset and jitter.
+    let max_delay = 0.4 * MAX_SAMPLE_RATE * (2f32.powf(40.0 / 12.0) + 2.0);
+    let mut history = RingBuffer::with_min_capacity((MAX_SAMPLE_RATE * BUFFER_SECONDS) as usize);
+    let delay = max_delay.ceil() as usize;
+    history.write(1.0);
+    for _ in 0..delay {
+        history.write(0.0);
+    }
+    assert_eq!(history.read_cubic(delay as f64), 1.0);
+}
 
 // Division indices: 0=2/1, 1=3/1, 2=4/1, 3=1/1, 4=1/2, 5=1/2T, 6=1/4, 7=1/4T, 8=1/8, 9=1/8T, 10=1/16, 11=1/16T, 12=1/32, 13=1/32T
 const DIVISION_BEATS: [f64; 14] = [
-    8.0,          // 2/1
-    12.0,         // 3/1
-    16.0,         // 4/1
-    4.0,          // 1/1
-    2.0,          // 1/2
-    4.0 / 3.0,    // 1/2T
-    1.0,          // 1/4
-    2.0 / 3.0,    // 1/4T
-    0.5,          // 1/8
-    1.0 / 3.0,    // 1/8T
-    0.25,         // 1/16
-    1.0 / 6.0,    // 1/16T
-    0.125,        // 1/32
-    1.0 / 12.0,   // 1/32T
+    8.0,        // 2/1
+    12.0,       // 3/1
+    16.0,       // 4/1
+    4.0,        // 1/1
+    2.0,        // 1/2
+    4.0 / 3.0,  // 1/2T
+    1.0,        // 1/4
+    2.0 / 3.0,  // 1/4T
+    0.5,        // 1/8
+    1.0 / 3.0,  // 1/8T
+    0.25,       // 1/16
+    1.0 / 6.0,  // 1/16T
+    0.125,      // 1/32
+    1.0 / 12.0, // 1/32T
 ];
 
 #[inline]
 fn division_to_ms(division: i32, tempo_bpm: f64) -> f32 {
     let beats = DIVISION_BEATS[division.clamp(0, 13) as usize];
-    let beat_ms = 60_000.0 / tempo_bpm;
+    let beat_ms = 60_000.0 / tempo_bpm.max(MIN_TEMPO_BPM);
     (beats * beat_ms) as f32
+}
+
+#[test]
+fn sync_divisions_and_minimum_tempo() {
+    assert_eq!(division_to_ms(0, 120.0), 4_000.0);
+    assert_eq!(division_to_ms(2, 120.0), 8_000.0);
+    assert_eq!(division_to_ms(2, 20.0), MAX_SYNC_DELAY_MS);
+    assert_eq!(division_to_ms(2, 10.0), MAX_SYNC_DELAY_MS);
 }
 
 #[derive(Clone, PartialEq)]
@@ -62,6 +87,8 @@ pub struct ShimmerGranular {
     buffer_r: RingBuffer,
     pool_l: GrainPool,
     pool_r: GrainPool,
+    smooth_shifter: SmoothShifter,
+    smooth_blend: f32,
 
     reverb: Reverb,
     grain_delay: GrainDelay,
@@ -74,6 +101,7 @@ pub struct ShimmerGranular {
 
     tail_cache: Option<TailParamsCache>,
     shimmer_was_on: bool,
+    shimmer_tail_blend: f32,
     tempo_bpm: f64,
 
     peak_meter: Arc<AtomicF32>,
@@ -91,6 +119,8 @@ impl Default for ShimmerGranular {
             buffer_r: RingBuffer::with_min_capacity(cap),
             pool_l: GrainPool::new(),
             pool_r: GrainPool::new(),
+            smooth_shifter: SmoothShifter::new(),
+            smooth_blend: 0.0,
             reverb: Reverb::new(sr),
             grain_delay: GrainDelay::new(sr),
             dc_l: DcBlocker::new(),
@@ -99,6 +129,7 @@ impl Default for ShimmerGranular {
             fb_state_r: 0.0,
             tail_cache: None,
             shimmer_was_on: true,
+            shimmer_tail_blend: 1.0,
             tempo_bpm: 120.0,
             peak_meter: Arc::new(AtomicF32::new(util::MINUS_INFINITY_DB)),
             peak_decay_weight: 0.0,
@@ -108,7 +139,7 @@ impl Default for ShimmerGranular {
 
 impl Plugin for ShimmerGranular {
     const NAME: &'static str = "Shimmer Granular";
-    const VENDOR: &'static str = "monoramens";
+    const VENDOR: &'static str = "Monoramen";
     const URL: &'static str = "";
     const EMAIL: &'static str = "monoramens@gmail.com";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -143,6 +174,9 @@ impl Plugin for ShimmerGranular {
         _context: &mut impl InitContext<Self>,
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
+        self.reverb = Reverb::new(self.sample_rate);
+        self.grain_delay = GrainDelay::new(self.sample_rate);
+        self.tail_cache = None;
         self.peak_decay_weight = 0.25f32.powf(1.0 / (self.sample_rate * 0.1));
         true
     }
@@ -152,6 +186,12 @@ impl Plugin for ShimmerGranular {
         self.buffer_r.clear();
         self.pool_l.reset();
         self.pool_r.reset();
+        self.smooth_shifter.reset();
+        self.smooth_blend = if self.params.shimmer_mode.value() == ShimmerMode::Smooth {
+            1.0
+        } else {
+            0.0
+        };
         self.reverb.reset();
         self.grain_delay.reset();
         self.dc_l.reset();
@@ -160,6 +200,11 @@ impl Plugin for ShimmerGranular {
         self.fb_state_r = 0.0;
         self.tail_cache = None;
         self.shimmer_was_on = true;
+        self.shimmer_tail_blend = if self.params.shimmer_enabled.value() {
+            1.0
+        } else {
+            0.0
+        };
     }
 
     fn process(
@@ -168,7 +213,7 @@ impl Plugin for ShimmerGranular {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        if let Some(bpm) = context.transport().tempo {
+        if let Some(bpm) = context.transport().tempo.filter(|bpm| bpm.is_finite() && *bpm > 0.0) {
             self.tempo_bpm = bpm;
         }
 
@@ -206,6 +251,7 @@ impl Plugin for ShimmerGranular {
                 self.params.grain_delay_time_ms.smoothed.next()
             };
             let gd_mix = self.params.gd_mix.smoothed.next();
+            let gd_pan = self.params.gd_pan.smoothed.next();
             let gd_detune = self.params.gd_detune.smoothed.next();
             let gd_hpf = self.params.gd_hpf.smoothed.next();
             let gd_lpf = self.params.gd_lpf.smoothed.next();
@@ -216,6 +262,7 @@ impl Plugin for ShimmerGranular {
 
             let size_samples = (grain_size_ms * 0.001 * self.sample_rate) as f64;
             let gp = GrainParams {
+                mode: self.params.pitch_mode.value(),
                 size_samples,
                 semitones: pitch_shift_st as f64,
                 density_hz: grain_density,
@@ -273,6 +320,7 @@ impl Plugin for ShimmerGranular {
             if !shimmer_on && self.shimmer_was_on {
                 self.pool_l.reset();
                 self.pool_r.reset();
+                self.smooth_shifter.reset();
                 self.grain_delay.reset();
                 self.fb_state_l = 0.0;
                 self.fb_state_r = 0.0;
@@ -282,7 +330,23 @@ impl Plugin for ShimmerGranular {
             let (pitched_l, pitched_r) = if shimmer_on {
                 let pl = self.pool_l.process_sample(&gp, &self.buffer_l);
                 let pr = self.pool_r.process_sample(&gp, &self.buffer_r);
-                (pl, pr)
+                let (sl, sr) = self.smooth_shifter.process(
+                    &self.buffer_l,
+                    &self.buffer_r,
+                    size_samples,
+                    pitch_shift_st as f64,
+                );
+                let target = if self.params.shimmer_mode.value() == ShimmerMode::Smooth {
+                    1.0
+                } else {
+                    0.0
+                };
+                let step = 1.0 / (self.sample_rate * 0.05).max(1.0);
+                self.smooth_blend += (target - self.smooth_blend).clamp(-step, step);
+                (
+                    pl + (sl - pl) * self.smooth_blend,
+                    pr + (sr - pr) * self.smooth_blend,
+                )
             } else {
                 (0.0, 0.0)
             };
@@ -297,6 +361,7 @@ impl Plugin for ShimmerGranular {
                     gd_mode,
                     self.sample_rate,
                     gd_mix,
+                    gd_pan,
                     gd_detune,
                     gd_hpf,
                     gd_lpf,
@@ -314,7 +379,11 @@ impl Plugin for ShimmerGranular {
 
             // Wet = early reflections + reverb tail + pitched+delayed shimmer branch.
             // tail_mix=0 → весь вклад в хвост, tail_mix=1 → весь вклад в shimmer.
-            let tail_w = 0.70 * (1.0 - tail_mix);
+            let target_blend = if shimmer_on { 1.0 } else { 0.0 };
+            let blend_step = 1.0 / (self.sample_rate * 0.02).max(1.0);
+            self.shimmer_tail_blend +=
+                (target_blend - self.shimmer_tail_blend).clamp(-blend_step, blend_step);
+            let tail_w = 0.70 * (1.0 - tail_mix * self.shimmer_tail_blend);
             let shimmer_w = 0.70 * tail_mix;
             let wet_l = early_l * 0.30 + tail_l * tail_w + delayed_l * shimmer_w;
             let wet_r = early_r * 0.30 + tail_r * tail_w + delayed_r * shimmer_w;
