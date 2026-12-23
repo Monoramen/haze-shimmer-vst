@@ -1,6 +1,6 @@
 # Haze Shimmer Granular
 
-[Русский](README.md) · **English**
+**English** · [Русский](README.ru.md)
 
 A stereo shimmer reverb with granular pitch shifting and delay. Haze turns incoming audio into space, from subtle reverb tails to shimmering octaves, rhythmic echoes, and granular textures. Written in Rust with [nih-plug](https://github.com/robbert-vdh/nih-plug), it is available as VST3 and CLAP.
 
@@ -40,6 +40,10 @@ Select **Granular** or **Smooth** at the top. Granular uses the Pitch Mode, Dens
 | **OUTPUT** | Dry/Wet balance, gain, output stereo width, and the balance between the tail and shimmer (**Tail Mix**). |
 | **GRAIN DELAY** | Time or rhythmic division, feedback, **Regen**, delay mix, detune, ducking, filters, and stereo mode. **Regen** feeds processed shimmer back into the reverb input. |
 | **ENV CURVE** | Attack and hold durations, attack and release curves, and Hann, Tukey, Smooth, and Perc shapes. |
+
+**Adjusting knobs:** drag vertically or use the mouse wheel; hold Shift for fine control. Double-click a knob to restore its default.
+
+**Typing values:** click the number below a knob, type a value, and press Enter or click elsewhere to apply it. Escape cancels. Units are optional, a decimal comma is accepted, and out-of-range numbers are limited to the parameter's range. Division takes a name such as `1/8T`; the envelope curves also accept `Lin`, `Log 0.5`, and `Exp 0.5`.
 
 **Pitch Mode:** Tuned plays the selected shift; Orbit cycles through intervals relative to it (0, −5, −12, −5 semitones); Classic preserves the character of the original algorithm. For example, +12 in Tuned is one octave up. The −6 and +6 buttons set exactly six semitones.
 
