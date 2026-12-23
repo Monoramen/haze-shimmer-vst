@@ -4,6 +4,7 @@ use nih_plug_egui::{EguiState, create_egui_editor};
 use std::sync::{Arc, atomic::Ordering};
 
 mod graphs;
+mod keyboard;
 mod knob;
 mod presets;
 mod theme;

@@ -7,6 +7,38 @@ use crate::dsp::grain_pool::PitchMode;
 use crate::dsp::shimmer::ShimmerMode;
 use crate::editor;
 
+/// Names of the delay divisions, in the order of DIVISION_BEATS.
+const DIVISIONS: [&str; 14] = [
+    "2/1", "3/1", "4/1", "1/1", "1/2", "1/2T", "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T",
+    "1/32", "1/32T",
+];
+
+fn format_curve(v: f32) -> String {
+    if v.abs() < 0.02 {
+        "Lin".to_string()
+    } else if v < 0.0 {
+        format!("Log {v:+.2}")
+    } else {
+        format!("Exp {v:+.2}")
+    }
+}
+
+/// Accepts what `format_curve` prints as well as a bare number.
+fn parse_curve(text: &str) -> Option<f32> {
+    let text = text.trim().to_ascii_lowercase();
+    if text == "lin" {
+        return Some(0.0);
+    }
+    let number = |s: &str| s.trim().parse::<f32>().ok();
+    if let Some(rest) = text.strip_prefix("log") {
+        number(rest).map(|v| -v.abs())
+    } else if let Some(rest) = text.strip_prefix("exp") {
+        number(rest).map(f32::abs)
+    } else {
+        number(&text)
+    }
+}
+
 #[derive(Params)]
 pub struct ShimmerParams {
     #[persist = "editor-state"]
@@ -199,15 +231,8 @@ impl Default for ShimmerParams {
                     max: 1.0,
                 },
             )
-            .with_value_to_string(Arc::new(|v| {
-                if v.abs() < 0.02 {
-                    "Lin".to_string()
-                } else if v < 0.0 {
-                    format!("Log {v:+.2}")
-                } else {
-                    format!("Exp {v:+.2}")
-                }
-            })),
+            .with_value_to_string(Arc::new(format_curve))
+            .with_string_to_value(Arc::new(parse_curve)),
 
             // В ShimmerParams
             env_release_curve: FloatParam::new(
@@ -218,15 +243,8 @@ impl Default for ShimmerParams {
                     max: 1.0,
                 }, // Ставим от -1 до 1
             )
-            .with_value_to_string(Arc::new(|v| {
-                if v.abs() < 0.02 {
-                    "Lin".into()
-                } else if v < 0.0 {
-                    format!("Log {v:+.2}")
-                } else {
-                    format!("Exp {v:+.2}")
-                }
-            })),
+            .with_value_to_string(Arc::new(format_curve))
+            .with_string_to_value(Arc::new(parse_curve)),
             position_jitter: FloatParam::new(
                 "Pos Jitter",
                 0.2,
@@ -285,21 +303,15 @@ impl Default for ShimmerParams {
                 6, // default 1/4
                 IntRange::Linear { min: 0, max: 13 },
             )
-            .with_value_to_string(Arc::new(|v| match v {
-                0 => "2/1".to_string(),
-                1 => "3/1".to_string(),
-                2 => "4/1".to_string(),
-                3 => "1/1".to_string(),
-                4 => "1/2".to_string(),
-                5 => "1/2T".to_string(),
-                6 => "1/4".to_string(),
-                7 => "1/4T".to_string(),
-                8 => "1/8".to_string(),
-                9 => "1/8T".to_string(),
-                10 => "1/16".to_string(),
-                11 => "1/16T".to_string(),
-                12 => "1/32".to_string(),
-                _ => "1/32T".to_string(),
+            .with_value_to_string(Arc::new(|v| {
+                DIVISIONS[v.clamp(0, DIVISIONS.len() as i32 - 1) as usize].to_string()
+            }))
+            .with_string_to_value(Arc::new(|text| {
+                let text = text.trim();
+                DIVISIONS
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(text))
+                    .map(|index| index as i32)
             })),
 
             tail_time_ms: FloatParam::new(
@@ -408,7 +420,8 @@ impl Default for ShimmerParams {
 
             output_width: FloatParam::new("Width", 1.0, FloatRange::Linear { min: 0.0, max: 2.0 })
                 .with_smoother(SmoothingStyle::Linear(30.0))
-                .with_value_to_string(Arc::new(|v| format!("{:.0}%", v * 100.0))),
+                .with_value_to_string(Arc::new(|v| format!("{:.0}%", v * 100.0)))
+                .with_string_to_value(formatters::s2v_f32_percentage()),
 
             tone_spread: FloatParam::new("Spread", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
                 .with_unit(" %")
