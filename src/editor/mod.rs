@@ -3,46 +3,60 @@ use nih_plug_egui::egui::{self, Color32, RichText, Stroke, StrokeKind, Vec2};
 use nih_plug_egui::{EguiState, create_egui_editor};
 use std::sync::{Arc, atomic::Ordering};
 
+mod graphs;
 mod knob;
 mod presets;
 mod theme;
+use graphs::Levels;
 use knob::ParamKnob;
 use theme::palette;
 
 use crate::ShimmerGranular;
-use crate::dsp::envelope::{self, EnvelopeShape};
+use crate::dsp::envelope::EnvelopeShape;
+use crate::dsp::fdn::decay_seconds;
 use crate::dsp::grain_pool::{ORBIT_OFFSETS, PitchMode};
 use crate::dsp::shimmer::ShimmerMode;
+use crate::meters::Meters;
 use crate::params::ShimmerParams;
 
 const INK: Color32 = Color32::from_rgb(37, 39, 35);
 const WIDTH: u32 = 752;
 const HEIGHT: u32 = 606;
+/// Controls that have no effect in the current mode.
+const INACTIVE_OPACITY: f32 = 0.42;
+
+#[derive(Default)]
+struct State {
+    browser: presets::Browser,
+    levels: Levels,
+}
 
 pub fn default_state() -> Arc<EguiState> {
     EguiState::from_size(WIDTH, HEIGHT)
 }
 
-pub fn create(params: Arc<ShimmerParams>) -> Option<Box<dyn Editor>> {
+pub fn create(params: Arc<ShimmerParams>, meters: Arc<Meters>) -> Option<Box<dyn Editor>> {
     create_egui_editor(
         params.editor_state.clone(),
-        presets::Browser::default(),
+        State::default(),
         |ctx, _| {
             ctx.style_mut(|s| {
                 s.spacing.item_spacing = Vec2::new(8.0, 4.0);
                 s.spacing.button_padding = Vec2::new(4.0, 2.0);
             });
         },
-        move |ctx, setter, browsing| {
+        move |ctx, setter, state| {
+            let dt = ctx.input(|i| i.stable_dt).min(0.1);
+            state.levels.update(&meters, dt);
             let dark = params.dark_theme.load(Ordering::Relaxed);
             theme::apply(ctx, dark);
             egui::CentralPanel::default()
                 .frame(egui::Frame::central_panel(&ctx.style()).fill(palette(dark).background))
                 .show(ctx, |ui| {
-                    header(ui, &params, setter, browsing);
-                    controls(ui, &params, setter);
+                    header(ui, &params, setter, state);
+                    controls(ui, &params, setter, &meters, &state.levels);
                 });
-            browsing.show(ctx, &params, setter);
+            state.browser.show(ctx, &params, setter);
         },
     )
 }
@@ -98,9 +112,16 @@ fn haze_icon(ui: &mut egui::Ui) {
     );
 }
 
-fn preset_button(ui: &egui::Ui, area: egui::Rect, name: &str) -> bool {
+enum PresetAction {
+    Browse,
+    Step(isize),
+}
+
+/// Preset name between two arrows that step through the factory list.
+fn preset_button(ui: &egui::Ui, area: egui::Rect, name: &str) -> Option<PresetAction> {
+    const ARROW_WIDTH: f32 = 22.0;
     let colors = palette(ui.visuals().dark_mode);
-    let width = area.width().min(164.0);
+    let width = area.width().min(178.0);
     let x = ui
         .ctx()
         .screen_rect()
@@ -110,24 +131,18 @@ fn preset_button(ui: &egui::Ui, area: egui::Rect, name: &str) -> bool {
         .max(area.left() + width * 0.5);
     let center = egui::pos2(x, area.center().y);
     let rect = egui::Rect::from_center_size(center, Vec2::new(width, 42.0));
-    let response = ui.interact(rect, ui.id().with("presets"), egui::Sense::click());
+    let response = ui
+        .interact(rect, ui.id().with("presets"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter_at(area);
     painter.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), 5.0, colors.edge);
-    painter.rect_filled(
-        rect,
-        5.0,
-        if response.hovered() {
-            colors.cap
-        } else {
-            colors.well
-        },
-    );
+    painter.rect_filled(rect, 5.0, colors.well);
     painter.rect_stroke(
         rect,
         5.0,
         Stroke::new(
             1.0,
-            if response.hovered() || response.has_focus() {
+            if response.contains_pointer() || response.has_focus() {
                 AMBER
             } else {
                 colors.edge
@@ -135,6 +150,44 @@ fn preset_button(ui: &egui::Ui, area: egui::Rect, name: &str) -> bool {
         ),
         StrokeKind::Inside,
     );
+
+    // The arrows sit on top of the button, so they take the click first.
+    let mut action = response.clicked().then_some(PresetAction::Browse);
+    for (by, x) in [(-1, rect.left()), (1, rect.right() - ARROW_WIDTH)] {
+        let zone = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top()),
+            Vec2::new(ARROW_WIDTH, rect.height()),
+        );
+        let arrow = ui
+            .interact(
+                zone,
+                ui.id().with(("preset step", by)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if by < 0 {
+                "Previous preset"
+            } else {
+                "Next preset"
+            });
+        let tip = zone.center() + Vec2::new(3.0 * by as f32, 0.0);
+        let back = -6.0 * by as f32;
+        painter.add(egui::Shape::line(
+            vec![tip + Vec2::new(back, -5.0), tip, tip + Vec2::new(back, 5.0)],
+            Stroke::new(
+                2.0,
+                if arrow.hovered() {
+                    CREAM
+                } else {
+                    AMBER.gamma_multiply(0.7)
+                },
+            ),
+        ));
+        if arrow.clicked() {
+            action = Some(PresetAction::Step(by));
+        }
+    }
+
     let label = center - Vec2::new(0.0, 9.0);
     painter.text(
         label,
@@ -158,15 +211,10 @@ fn preset_button(ui: &egui::Ui, area: egui::Rect, name: &str) -> bool {
         egui::FontId::proportional(14.0),
         CREAM,
     );
-    response.clicked()
+    action
 }
 
-fn header(
-    ui: &mut egui::Ui,
-    p: &ShimmerParams,
-    setter: &ParamSetter,
-    browsing: &mut presets::Browser,
-) {
+fn header(ui: &mut egui::Ui, p: &ShimmerParams, setter: &ParamSetter, state: &mut State) {
     let colors = palette(ui.visuals().dark_mode);
     ui.visuals_mut().selection.bg_fill = colors.sand;
     let old_height = ui.spacing().interact_size.y;
@@ -213,16 +261,18 @@ fn header(
         );
         let painter = ui.painter_at(rect);
         let density = p.grain_density.modulated_normalized_value();
-        let depth = p.grain_size_ms.modulated_normalized_value();
+        // The waves drift slowly at rest and swell with the output.
+        let height = (9.0 + p.grain_size_ms.modulated_normalized_value() * 9.0)
+            * (0.7 + 0.6 * state.levels.energy);
+        let drift = state.levels.drift;
         for layer in 0..12 {
             let t = layer as f32 / 11.0;
             let points = (0..=96)
                 .map(|i| {
                     let x = i as f32 / 96.0;
                     let window = (std::f32::consts::TAU * x).sin().abs();
-                    let wave = (x * (10.0 + density * 16.0) - t * 3.5).sin();
-                    let y =
-                        (t - 0.5) * 10.0 + window * (wave * (9.0 + depth * 9.0) + (t - 0.5) * 9.0);
+                    let wave = (x * (10.0 + density * 16.0) - t * 3.5 - drift).sin();
+                    let y = (t - 0.5) * 10.0 + window * (wave * height + (t - 0.5) * 9.0);
                     egui::pos2(rect.left() + x * rect.width(), rect.center().y + y)
                 })
                 .collect();
@@ -231,8 +281,11 @@ fn header(
                 Stroke::new(1.0, colors.copper.lerp_to_gamma(colors.sand, t)),
             ));
         }
-        if preset_button(ui, rect, &browsing.current_name(p)) {
-            browsing.open = true;
+        let browser = &mut state.browser;
+        match preset_button(ui, rect, &browser.current_name(p)) {
+            Some(PresetAction::Browse) => browser.open = true,
+            Some(PresetAction::Step(by)) => browser.step(by, p, setter),
+            None => {}
         }
         ui.vertical(|ui| {
             ui.set_width(modes_width);
@@ -245,16 +298,18 @@ fn header(
                     ("Smooth", ShimmerMode::Smooth),
                 ],
             );
-            choices(
-                ui,
-                &p.pitch_mode,
-                setter,
-                &[
-                    ("Classic", PitchMode::Classic),
-                    ("Tuned", PitchMode::Tuned),
-                    ("Orbit", PitchMode::Orbit),
-                ],
-            );
+            dimmed(ui, p.shimmer_mode.value() == ShimmerMode::Smooth, |ui| {
+                choices(
+                    ui,
+                    &p.pitch_mode,
+                    setter,
+                    &[
+                        ("Classic", PitchMode::Classic),
+                        ("Tuned", PitchMode::Tuned),
+                        ("Orbit", PitchMode::Orbit),
+                    ],
+                );
+            });
             let pitch = p.pitch_shift_semitones.value() as f64;
             let info = if p.shimmer_mode.value() == ShimmerMode::Smooth {
                 "Smooth: Size / Pitch".to_string()
@@ -278,8 +333,26 @@ fn header(
     ui.spacing_mut().interact_size.y = old_height;
 }
 
-fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
+fn dimmed(ui: &mut egui::Ui, dim: bool, content: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        if dim {
+            ui.multiply_opacity(INACTIVE_OPACITY);
+        }
+        content(ui);
+    });
+}
+
+fn controls(
+    ui: &mut egui::Ui,
+    params: &ShimmerParams,
+    setter: &ParamSetter,
+    meters: &Meters,
+    levels: &Levels,
+) {
     let colors = palette(ui.visuals().dark_mode);
+    let shimmer = params.shimmer_enabled.value();
+    // Density, jitter, drift and the grain window only shape the granular engine.
+    let grains = shimmer && params.shimmer_mode.value() == ShimmerMode::Granular;
     ui.add_space(4.0);
     ui.columns(4, |cols| {
         section(
@@ -289,19 +362,23 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
             Some((&params.shimmer_enabled, setter, "ON", "OFF")),
             |ui| {
                 knob_row(ui, 2, |ui| {
-                    ui.add(ParamKnob::new("Size", &params.grain_size_ms, setter));
-                    ui.add(ParamKnob::new(
-                        "Pitch",
-                        &params.pitch_shift_semitones,
-                        setter,
-                    ));
+                    ui.add(ParamKnob::new("Size", &params.grain_size_ms, setter).active(shimmer));
+                    ui.add(
+                        ParamKnob::new("Pitch", &params.pitch_shift_semitones, setter)
+                            .bipolar()
+                            .active(shimmer),
+                    );
                 });
                 knob_row(ui, 2, |ui| {
-                    ui.add(ParamKnob::new("Density", &params.grain_density, setter));
-                    ui.add(ParamKnob::new("Pos Jit", &params.position_jitter, setter));
+                    ui.add(ParamKnob::new("Density", &params.grain_density, setter).active(grains));
+                    ui.add(
+                        ParamKnob::new("Pos Jit", &params.position_jitter, setter).active(grains),
+                    );
                 });
                 ui.add_space(4.0);
-                pitch_choices(ui, &params.pitch_shift_semitones, setter);
+                dimmed(ui, !shimmer, |ui| {
+                    pitch_choices(ui, &params.pitch_shift_semitones, setter);
+                });
             },
         );
 
@@ -314,6 +391,9 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
                 ui.add(ParamKnob::new("Diffusion", &params.tail_diffusion, setter));
                 ui.add(ParamKnob::new("Mod", &params.tail_modulation_ms, setter));
             });
+            ui.add_space(4.0);
+            let seconds = decay_seconds(params.tail_time_ms.value(), params.tail_feedback.value());
+            graphs::tail_decay(ui, seconds);
         });
 
         section(&mut cols[2], "TONE", colors.gold, None, |ui| {
@@ -322,9 +402,11 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
                 ui.add(ParamKnob::new("LPF", &params.tail_lpf, setter));
             });
             knob_row(ui, 2, |ui| {
-                ui.add(ParamKnob::new("Drift", &params.pitch_jitter, setter));
+                ui.add(ParamKnob::new("Drift", &params.pitch_jitter, setter).active(grains));
                 ui.add(ParamKnob::new("Spread", &params.tone_spread, setter));
             });
+            ui.add_space(4.0);
+            graphs::tone_response(ui, params.tail_hpf.value(), params.tail_lpf.value());
         });
 
         section(&mut cols[3], "OUTPUT", colors.sand, None, |ui| {
@@ -333,10 +415,11 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
                 ui.add(ParamKnob::new("Gain", &params.output_gain, setter));
             });
             knob_row(ui, 2, |ui| {
-                ui.add(ParamKnob::new("Width", &params.output_width, setter));
-                ui.add(ParamKnob::new("Tail Mix", &params.tail_mix, setter));
+                ui.add(ParamKnob::new("Width", &params.output_width, setter).bipolar());
+                ui.add(ParamKnob::new("Tail Mix", &params.tail_mix, setter).active(shimmer));
             });
             ui.add_space(4.0);
+            graphs::output_meter(ui, levels);
         });
     });
 
@@ -350,6 +433,9 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
             colors.gold,
             Some((&params.grain_delay_sync, setter, "SYNC", "FREE")),
             |ui| {
+                if !shimmer {
+                    ui.multiply_opacity(INACTIVE_OPACITY);
+                }
                 let sync_on = params.grain_delay_sync.value();
                 knob_row(ui, 4, |ui| {
                     if sync_on {
@@ -393,13 +479,18 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
             release_curve: params.env_release_curve.value(),
         };
         section(&mut cols[1], "ENV CURVE", colors.copper, None, |ui| {
-            draw_envelope_curve(ui, shape, if compact(ui) { 62.0 } else { 78.0 });
+            if !grains {
+                ui.multiply_opacity(INACTIVE_OPACITY);
+            }
+            let shown = if levels.running() { usize::MAX } else { 0 };
+            let height = if compact(ui) { 62.0 } else { 78.0 };
+            graphs::envelope_curve(ui, shape, height, meters.grain_phases().take(shown));
             ui.add_space(4.0);
             knob_row(ui, 4, |ui| {
                 ui.add(ParamKnob::new("Atk", &params.env_attack, setter));
-                ui.add(ParamKnob::new("Atk Crv", &params.env_attack_curve, setter));
+                ui.add(ParamKnob::new("Atk Crv", &params.env_attack_curve, setter).bipolar());
                 ui.add(ParamKnob::new("Hold", &params.env_hold, setter));
-                ui.add(ParamKnob::new("Rel Crv", &params.env_release_curve, setter));
+                ui.add(ParamKnob::new("Rel Crv", &params.env_release_curve, setter).bipolar());
             });
             ui.add_space(4.0);
             envelope_presets(ui, params, setter, shape);
@@ -410,6 +501,7 @@ fn controls(ui: &mut egui::Ui, params: &ShimmerParams, setter: &ParamSetter) {
 fn button(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> bool {
     let colors = palette(ui.visuals().dark_mode);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter_at(rect);
     let shadow = rect.translate(Vec2::new(0.0, 2.0));
     painter.rect_filled(shadow, 2.0, colors.shadow);
@@ -453,6 +545,7 @@ fn button(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> bool {
 fn toggle_switch(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
     let colors = palette(ui.visuals().dark_mode);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(55.0, 22.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter_at(rect);
     painter.text(
         egui::pos2(rect.left(), rect.center().y),
@@ -622,80 +715,6 @@ fn envelope_presets(
             button(ui, "Custom", true, width);
         }
     });
-}
-
-fn draw_envelope_curve(ui: &mut egui::Ui, shape: EnvelopeShape, height: f32) {
-    let colors = palette(ui.visuals().dark_mode);
-    let desired = Vec2::new(ui.available_width(), height);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect);
-
-    // 1. Фон и рамка
-    painter.rect_filled(rect, 2.0, colors.graph);
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, colors.edge), StrokeKind::Inside);
-
-    let inner_rect = rect.shrink(8.0);
-
-    // 2. Отрисовка фоновой сетки (Grid)
-    let grid_stroke = Stroke::new(1.0, colors.grid);
-    for i in 1..4 {
-        let x = inner_rect.left() + inner_rect.width() * (i as f32 / 4.0);
-        painter.line_segment(
-            [
-                egui::pos2(x, inner_rect.top()),
-                egui::pos2(x, inner_rect.bottom()),
-            ],
-            grid_stroke,
-        );
-        let y = inner_rect.top() + inner_rect.height() * (i as f32 / 4.0);
-        painter.line_segment(
-            [
-                egui::pos2(inner_rect.left(), y),
-                egui::pos2(inner_rect.right(), y),
-            ],
-            grid_stroke,
-        );
-    }
-
-    // Рассчитываем точки кривой
-    const STEPS: usize = 120;
-    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(STEPS + 1);
-    for i in 0..=STEPS {
-        let phase = i as f32 / STEPS as f32;
-        let val = envelope::evaluate(shape, phase);
-        let x = inner_rect.left() + phase * inner_rect.width();
-        let y = inner_rect.bottom() - val * inner_rect.height();
-        pts.push(egui::pos2(x, y));
-    }
-
-    for point in &pts {
-        painter.line_segment(
-            [*point, egui::pos2(point.x, inner_rect.bottom())],
-            Stroke::new(1.2, colors.bars),
-        );
-    }
-    painter.add(egui::Shape::line(
-        pts,
-        Stroke::new(2.0, Color32::from_rgb(228, 193, 115)),
-    ));
-    let mut a = shape.attack.clamp(0.0, 1.0);
-    let mut h = shape.hold.clamp(0.0, 1.0);
-    if a + h > 0.98 {
-        let sum = (a + h) / 0.98;
-        a /= sum;
-        h /= sum;
-    }
-
-    let key_phases = [0.0, a, a + h, 1.0];
-    for phase in key_phases {
-        let val = envelope::evaluate(shape, phase);
-        let x = inner_rect.left() + phase * inner_rect.width();
-        let y = inner_rect.bottom() - val * inner_rect.height();
-
-        // Рисуем точку с обводкой
-        painter.circle_filled(egui::pos2(x, y), 3.5, Color32::from_rgb(241, 212, 143));
-        painter.circle_stroke(egui::pos2(x, y), 4.0, Stroke::new(1.0, INK));
-    }
 }
 
 #[cfg(test)]

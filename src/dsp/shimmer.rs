@@ -22,25 +22,20 @@ impl SmoothShifter {
         self.phase = 0.0;
     }
 
-    pub fn process(
-        &mut self,
-        left: &RingBuffer,
-        right: &RingBuffer,
-        size: f64,
-        semitones: f64,
-    ) -> (f32, f32) {
+    /// `ratio` is the playback speed: 2 is an octave up.
+    #[inline]
+    pub fn process(&mut self, buffer: &RingBuffer, size: f64, ratio: f64) -> (f32, f32) {
         let size = size.max(4.0);
         let phase_a = self.phase;
         let phase_b = (phase_a + 0.5).fract();
         let weight = (0.5 - 0.5 * (std::f64::consts::TAU * phase_a).cos()) as f32;
-        let read = |buffer: &RingBuffer| {
-            buffer.read_cubic(2.0 + phase_a * size) * weight
-                + buffer.read_cubic(2.0 + phase_b * size) * (1.0 - weight)
-        };
-        let output = (read(left), read(right));
-        let ratio = 2.0_f64.powf(semitones / 12.0);
+        let a = buffer.read_cubic(2.0 + phase_a * size);
+        let b = buffer.read_cubic(2.0 + phase_b * size);
         self.phase = (self.phase + (1.0 - ratio) / size).rem_euclid(1.0);
-        output
+        (
+            a.0 * weight + b.0 * (1.0 - weight),
+            a.1 * weight + b.1 * (1.0 - weight),
+        )
     }
 }
 
@@ -52,12 +47,12 @@ mod tests {
     fn constant_signal_is_preserved_across_pitch_and_wraps() {
         let mut buffer = RingBuffer::with_min_capacity(1024);
         for _ in 0..1024 {
-            buffer.write(0.5);
+            buffer.write(0.5, 0.5);
         }
-        for pitch in [-36.0, 0.0, 12.0, 36.0] {
+        for ratio in [0.125, 1.0, 2.0, 8.0] {
             let mut shifter = SmoothShifter::new();
             for _ in 0..4096 {
-                let (left, right) = shifter.process(&buffer, &buffer, 128.0, pitch);
+                let (left, right) = shifter.process(&buffer, 128.0, ratio);
                 assert!((left - 0.5).abs() < 1e-6);
                 assert_eq!(left, right);
             }
@@ -72,8 +67,8 @@ mod tests {
         let mut energy = 0.0_f64;
         for i in 0..12000 {
             let t = i as f64;
-            buffer.write((std::f64::consts::TAU * t / 100.0).sin() as f32);
-            let (output, _) = shifter.process(&buffer, &buffer, 1000.0, 12.0);
+            buffer.write((std::f64::consts::TAU * t / 100.0).sin() as f32, 0.0);
+            let (output, _) = shifter.process(&buffer, 1000.0, 2.0);
             if i >= 2000 {
                 correlation += output as f64 * (std::f64::consts::TAU * t / 50.0).sin();
                 energy += (output as f64).powi(2);

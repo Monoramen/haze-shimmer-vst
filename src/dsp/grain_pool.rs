@@ -41,6 +41,8 @@ impl GrainParams {
 
 pub struct GrainPool {
     grains: [Grain; MAX_GRAINS],
+    /// Every active grain sits below this index, so quiet slots cost nothing.
+    used: usize,
     samples_until_next: f64,
     rng: Rng,
     spawn_index: u64,
@@ -49,7 +51,8 @@ pub struct GrainPool {
 impl GrainPool {
     pub fn new() -> Self {
         Self {
-            grains: [Grain::INACTIVE; MAX_GRAINS],
+            grains: [Grain::inactive(); MAX_GRAINS],
+            used: 0,
             samples_until_next: 0.0,
             rng: Rng::new(0xC0FFEE),
             spawn_index: 0,
@@ -57,16 +60,16 @@ impl GrainPool {
     }
 
     pub fn reset(&mut self) {
-        for g in &mut self.grains {
-            *g = Grain::INACTIVE;
-        }
+        self.grains = [Grain::inactive(); MAX_GRAINS];
+        self.used = 0;
         self.samples_until_next = 0.0;
         self.spawn_index = 0;
     }
 
     fn spawn(&mut self, params: &GrainParams) {
-        let slot = self.grains.iter_mut().find(|g| !g.active);
-        let Some(slot) = slot else { return };
+        let Some(index) = self.grains.iter().position(|g| !g.active) else {
+            return;
+        };
 
         // Apply pitch jitter first so start_delay tracks the actual speed
         // used by this grain — keeps the overlap grid aligned.
@@ -106,7 +109,8 @@ impl GrainPool {
         // samples, so amplitude adds linearly (1/N), not as 1/√N.
         let gain = (1.0 / overlap_count) as f32;
 
-        *slot = Grain::new(
+        self.used = self.used.max(index + 1);
+        self.grains[index] = Grain::new(
             start_delay,
             params.size_samples,
             speed,
@@ -137,18 +141,31 @@ impl GrainPool {
         Self::spawn_period_info(params).1
     }
 
+    /// Positions (0..1) of the grains sounding right now.
+    pub fn phases(&self) -> impl Iterator<Item = f32> {
+        self.grains[..self.used]
+            .iter()
+            .filter(|g| g.active)
+            .map(|g| g.phase as f32)
+    }
+
     /// Process one sample: advance scheduler and mix active grains.
     #[inline]
-    pub fn process_sample(&mut self, params: &GrainParams, buffer: &RingBuffer) -> f32 {
+    pub fn process_sample(&mut self, params: &GrainParams, buffer: &RingBuffer) -> (f32, f32) {
         if self.samples_until_next <= 0.0 {
             self.spawn(params);
             self.samples_until_next += Self::spawn_period(params);
         }
         self.samples_until_next -= 1.0;
 
-        let mut out = 0.0;
-        for g in &mut self.grains {
-            out += g.tick(buffer);
+        let mut out = (0.0, 0.0);
+        for g in &mut self.grains[..self.used] {
+            let (left, right) = g.tick(buffer);
+            out.0 += left;
+            out.1 += right;
+        }
+        while self.used > 0 && !self.grains[self.used - 1].active {
+            self.used -= 1;
         }
         out
     }
@@ -190,9 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn changing_mode_keeps_active_grains_and_stereo_pools_in_sync() {
-        let mut left = GrainPool::new();
-        let mut right = GrainPool::new();
+    fn changing_mode_keeps_active_grains() {
+        let mut pool = GrainPool::new();
         let mut params = GrainParams {
             mode: PitchMode::Tuned,
             size_samples: 4800.0,
@@ -203,17 +219,37 @@ mod tests {
             pitch_jitter_cents: 25.0,
             sample_rate: 48000.0,
         };
-        left.spawn(&params);
-        right.spawn(&params);
-        let original_speed = left.grains[0].speed;
+        pool.spawn(&params);
+        let original_speed = pool.grains[0].speed;
         params.mode = PitchMode::Orbit;
-        left.spawn(&params);
-        right.spawn(&params);
-        assert_eq!(left.grains[0].speed, original_speed);
-        assert_eq!(left.spawn_index, 2);
-        for i in 0..2 {
-            assert_eq!(left.grains[i].speed, right.grains[i].speed);
-            assert_eq!(left.grains[i].current_delay, right.grains[i].current_delay);
+        pool.spawn(&params);
+        assert_eq!(pool.grains[0].speed, original_speed);
+        assert_eq!(pool.spawn_index, 2);
+    }
+
+    #[test]
+    fn finished_grains_free_their_slots() {
+        let mut pool = GrainPool::new();
+        let buffer = RingBuffer::with_min_capacity(65536);
+        let mut params = GrainParams {
+            mode: PitchMode::Tuned,
+            size_samples: 4800.0,
+            semitones: 0.0,
+            density_hz: 100.0,
+            envelope: EnvelopeShape::default(),
+            position_jitter: 0.0,
+            pitch_jitter_cents: 0.0,
+            sample_rate: 48000.0,
+        };
+        for _ in 0..20_000 {
+            pool.process_sample(&params, &buffer);
+            assert!(pool.used <= 11);
+            assert!(pool.phases().all(|phase| (0.0..=1.0).contains(&phase)));
         }
+        params.density_hz = 1.0;
+        for _ in 0..10_000 {
+            pool.process_sample(&params, &buffer);
+        }
+        assert!(pool.used <= 1);
     }
 }

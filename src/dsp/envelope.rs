@@ -24,52 +24,101 @@ impl Default for EnvelopeShape {
     }
 }
 
-#[inline]
-pub fn evaluate(shape: EnvelopeShape, phase: f32) -> f32 {
-    let p = phase.clamp(0.0, 1.0);
+/// Minimum release as a fraction of the grain. Even when the user picks
+/// attack+hold ≈ 1.0, we force a short ramp to zero at the tail so grains
+/// never terminate on a non-zero sample (audible click).
+const MIN_RELEASE: f32 = 0.02;
 
-    // Minimum release as a fraction of the grain. Even when the user picks
-    // attack+hold ≈ 1.0, we force a short ramp to zero at the tail so grains
-    // never terminate on a non-zero sample (audible click).
-    const MIN_RELEASE: f32 = 0.02;
+/// An [`EnvelopeShape`] with everything that is constant over a grain worked out.
+#[derive(Clone, Copy, Debug)]
+pub struct Envelope {
+    attack: f32,
+    /// Phase at which the release begins.
+    release: f32,
+    attack_exponent: f32,
+    release_exponent: f32,
+}
 
-    let mut a = shape.attack.clamp(0.0, 1.0);
-    let mut h = shape.hold.clamp(0.0, 1.0);
-
-    if a + h > 1.0 - MIN_RELEASE {
-        let sum = (a + h) / (1.0 - MIN_RELEASE);
-        a /= sum;
-        h /= sum;
-    }
-    let r = (1.0 - a - h).max(MIN_RELEASE);
-
-    // Обработка фаз
-    if p <= a {
-        if a <= f32::EPSILON {
-            return 1.0;
+impl Envelope {
+    pub fn new(shape: EnvelopeShape) -> Self {
+        let mut attack = shape.attack.clamp(0.0, 1.0);
+        let mut hold = shape.hold.clamp(0.0, 1.0);
+        if attack + hold > 1.0 - MIN_RELEASE {
+            let sum = (attack + hold) / (1.0 - MIN_RELEASE);
+            attack /= sum;
+            hold /= sum;
         }
-        // Используем attack_curve
-        shape_ramp(p / a, shape.attack_curve)
-    } else if p <= a + h {
-        1.0
-    } else if r > f32::EPSILON {
-        let t = (p - a - h) / r;
-        // Используем release_curve
-        shape_ramp(1.0 - t, shape.release_curve)
-    } else {
-        0.0
+        Self {
+            attack,
+            release: attack + hold,
+            attack_exponent: exponent(shape.attack_curve),
+            release_exponent: exponent(shape.release_curve),
+        }
+    }
+
+    /// Phases where the attack ends and where the release begins.
+    pub fn corners(&self) -> (f32, f32) {
+        (self.attack, self.release)
+    }
+
+    #[inline]
+    pub fn at(&self, phase: f32) -> f32 {
+        let p = phase.clamp(0.0, 1.0);
+        if p < self.attack {
+            ramp(p / self.attack, self.attack_exponent)
+        } else if p <= self.release {
+            1.0
+        } else {
+            ramp((1.0 - p) / (1.0 - self.release), self.release_exponent)
+        }
     }
 }
 
-/// Map [0,1] through a curve: 0 = linear, +1 = exponential (slow-in / fast-out),
-/// -1 = logarithmic (fast-in / slow-out). t=0→0, t=1→1 always.
-#[inline]
-fn shape_ramp(t: f32, curve: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+/// Curve as an exponent in [1/4, 4] — smooth and monotonic around 1.
+fn exponent(curve: f32) -> f32 {
     if curve.abs() < 1e-4 {
-        return t;
+        1.0
+    } else {
+        4.0f32.powf(curve)
     }
-    // Exponent in [1/4, 4] via 4^curve — smooth monotonic around 1.
-    let k = 4.0f32.powf(curve);
-    t.powf(k)
+}
+
+/// Map [0,1] through a power curve; t=0→0, t=1→1 always.
+/// The two ends of the default envelope skip the costly `powf`.
+#[inline]
+fn ramp(t: f32, exponent: f32) -> f32 {
+    if exponent == 1.0 {
+        t
+    } else if exponent == 4.0 {
+        let squared = t * t;
+        squared * squared
+    } else {
+        t.powf(exponent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grains_always_start_and_end_silent_and_peak_at_one() {
+        for attack in [0.01, 0.5, 1.0] {
+            for hold in [0.0, 0.7, 1.0] {
+                for curve in [-1.0, 0.0, 0.3, 1.0] {
+                    let env = Envelope::new(EnvelopeShape {
+                        attack,
+                        hold,
+                        attack_curve: curve,
+                        release_curve: curve,
+                    });
+                    let (peak, release) = env.corners();
+                    assert_eq!(env.at(0.0), 0.0);
+                    assert!(env.at(1.0).abs() < 1e-6);
+                    assert_eq!(env.at(peak), 1.0);
+                    assert!(release <= 1.0 - MIN_RELEASE + 1e-6);
+                }
+            }
+        }
+    }
 }

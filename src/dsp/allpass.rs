@@ -1,28 +1,24 @@
-use super::delay_line::DelayLine;
+use super::delay_line::DelayBank;
 
 /// Schroeder allpass: y = -g*x + z, where z = delayed(x + g*y)
 pub struct Allpass {
-    line: DelayLine,
-    delay_samples: f32,
+    line: DelayBank<1>,
+    delay_samples: usize,
     gain: f32,
 }
 
 impl Allpass {
-    pub fn new(max_delay_samples: usize) -> Self {
+    pub fn new(delay_samples: usize, gain: f32) -> Self {
+        let delay_samples = delay_samples.max(1);
         Self {
-            line: DelayLine::with_min_capacity(max_delay_samples.max(2)),
-            delay_samples: max_delay_samples as f32 * 0.5,
-            gain: 0.5,
+            line: DelayBank::new(delay_samples),
+            delay_samples,
+            gain,
         }
     }
 
     pub fn reset(&mut self) {
         self.line.clear();
-    }
-
-    pub fn set_delay(&mut self, delay_samples: f32) {
-        let cap = self.line.capacity() as f32;
-        self.delay_samples = delay_samples.clamp(1.0, cap - 2.0);
     }
 
     pub fn set_gain(&mut self, gain: f32) {
@@ -31,33 +27,24 @@ impl Allpass {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let delayed = self.line.read(self.delay_samples);
+        let delayed = self.line.read_whole(0, self.delay_samples);
         let v = x + delayed * self.gain;
-        self.line.write(v);
+        self.line.write([v]);
         delayed - v * self.gain
     }
 }
 
-/// Four cascaded allpasses for diffusion (kept for potential future use).
-#[allow(dead_code)]
+/// Four cascaded allpasses that smear transients before they enter the late tail.
 pub struct DiffusionChain {
     stages: [Allpass; 4],
 }
 
-#[allow(dead_code)]
 impl DiffusionChain {
-    pub fn new(sample_rate: f32) -> Self {
-        // Prime-ish delay lengths in ms, scaled to sample rate.
-        let lengths_ms = [5.3, 7.7, 11.1, 17.3];
-        let stages = [
-            Allpass::new((lengths_ms[0] * 0.001 * sample_rate).ceil() as usize * 2),
-            Allpass::new((lengths_ms[1] * 0.001 * sample_rate).ceil() as usize * 2),
-            Allpass::new((lengths_ms[2] * 0.001 * sample_rate).ceil() as usize * 2),
-            Allpass::new((lengths_ms[3] * 0.001 * sample_rate).ceil() as usize * 2),
-        ];
-        let mut chain = Self { stages };
-        chain.configure(sample_rate, 0.5);
-        chain
+    pub fn new(lengths_ms: [f32; 4], sample_rate: f32) -> Self {
+        Self {
+            stages: lengths_ms
+                .map(|ms| Allpass::new((ms * 0.001 * sample_rate).round() as usize, 0.0)),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -66,23 +53,33 @@ impl DiffusionChain {
         }
     }
 
-    /// amount in [0, 1] — blend between bypass and full diffusion gain (~0.7).
-    pub fn configure(&mut self, sample_rate: f32, amount: f32) {
-        let amt = amount.clamp(0.0, 1.0);
-        let lengths_ms = [5.3, 7.7, 11.1, 17.3];
-        let g = 0.7 * amt;
-        for (i, stage) in self.stages.iter_mut().enumerate() {
-            stage.set_delay(lengths_ms[i] * 0.001 * sample_rate);
-            stage.set_gain(g);
+    /// amount in [0, 1]: 0 is a plain delay, 1 is full diffusion (gain 0.7).
+    pub fn configure(&mut self, amount: f32) {
+        for s in &mut self.stages {
+            s.set_gain(0.7 * amount.clamp(0.0, 1.0));
         }
     }
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let mut y = x;
-        for s in &mut self.stages {
-            y = s.process(y);
-        }
-        y
+        self.stages.iter_mut().fold(x, |y, stage| stage.process(y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diffusion_preserves_energy_and_spreads_the_impulse() {
+        let mut chain = DiffusionChain::new([2.3, 3.7, 5.9, 9.1], 48_000.0);
+        chain.configure(0.8);
+        let response: Vec<f32> = (0..48_000)
+            .map(|i| chain.process(if i == 0 { 1.0 } else { 0.0 }))
+            .collect();
+        let energy: f32 = response.iter().map(|x| x * x).sum();
+        let peak = response.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        assert!((energy - 1.0).abs() < 1e-3, "{energy}");
+        assert!(peak < 0.5, "{peak}");
     }
 }

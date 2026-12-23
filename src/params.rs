@@ -2,6 +2,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use std::sync::{Arc, atomic::AtomicBool};
 
+use crate::dsp::fdn::{MAX_MODULATION_MS, MAX_TIME_MS};
 use crate::dsp::grain_pool::PitchMode;
 use crate::dsp::shimmer::ShimmerMode;
 use crate::editor;
@@ -306,7 +307,7 @@ impl Default for ShimmerParams {
                 480.0,
                 FloatRange::Skewed {
                     min: 50.0,
-                    max: 6000.0,
+                    max: MAX_TIME_MS,
                     factor: FloatRange::skew_factor(-1.0),
                 },
             )
@@ -339,7 +340,7 @@ impl Default for ShimmerParams {
                 2.0,
                 FloatRange::Linear {
                     min: 0.0,
-                    max: 10.0,
+                    max: MAX_MODULATION_MS,
                 },
             )
             .with_unit(" ms")

@@ -857,6 +857,13 @@ impl Browser {
         }
     }
 
+    /// Loads the neighbour of the last chosen preset, wrapping at both ends.
+    pub(super) fn step(&mut self, by: isize, params: &ShimmerParams, setter: &ParamSetter) {
+        let next = neighbour(self.selected, by);
+        PRESETS[next].3.apply(params, setter);
+        self.selected = Some(next);
+    }
+
     fn rows(&self) -> Vec<usize> {
         let query = self.query.trim().to_ascii_lowercase();
         let mut rows: Vec<_> = (0..PRESETS.len())
@@ -1075,6 +1082,15 @@ impl Browser {
     }
 }
 
+fn neighbour(selected: Option<usize>, by: isize) -> usize {
+    let count = PRESETS.len() as isize;
+    match selected {
+        Some(i) => (i as isize + by).rem_euclid(count) as usize,
+        None if by < 0 => PRESETS.len() - 1,
+        None => 0,
+    }
+}
+
 impl Preset {
     fn mode(&self) -> &'static str {
         if !self.shimmer_enabled {
@@ -1204,6 +1220,15 @@ mod tests {
         assert_eq!(browser.rows(), vec![10, 13]);
         browser.query = "missing".into();
         assert!(browser.rows().is_empty());
+    }
+
+    #[test]
+    fn stepping_wraps_and_starts_at_the_nearest_end() {
+        assert_eq!(neighbour(None, 1), 0);
+        assert_eq!(neighbour(None, -1), 39);
+        assert_eq!(neighbour(Some(39), 1), 0);
+        assert_eq!(neighbour(Some(0), -1), 39);
+        assert_eq!(neighbour(Some(5), 1), 6);
     }
 
     #[test]

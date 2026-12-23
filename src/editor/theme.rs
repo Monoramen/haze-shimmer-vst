@@ -22,6 +22,11 @@ pub(super) struct Palette {
     pub graph: Color32,
     pub grid: Color32,
     pub bars: Color32,
+    /// Lit parts of the displays.
+    pub lit: Color32,
+    pub clip: Color32,
+    /// Unused part of a knob's value ring.
+    pub track: Color32,
 }
 
 const LIGHT: Palette = Palette {
@@ -46,6 +51,9 @@ const LIGHT: Palette = Palette {
     graph: Color32::from_rgb(51, 53, 43),
     grid: Color32::from_rgb(80, 79, 61),
     bars: Color32::from_rgb(91, 86, 59),
+    lit: Color32::from_rgb(190, 164, 104),
+    clip: Color32::from_rgb(226, 92, 62),
+    track: Color32::from_rgb(190, 177, 145),
 };
 
 const DARK: Palette = Palette {
@@ -70,6 +78,9 @@ const DARK: Palette = Palette {
     graph: Color32::from_rgb(19, 21, 24),
     grid: Color32::from_rgb(53, 56, 60),
     bars: Color32::from_rgb(85, 72, 54),
+    lit: Color32::from_rgb(184, 148, 100),
+    clip: Color32::from_rgb(240, 98, 70),
+    track: Color32::from_rgb(57, 61, 68),
 };
 
 pub(super) fn palette(dark: bool) -> &'static Palette {
